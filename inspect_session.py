@@ -54,6 +54,9 @@ def inspect(folder, emit=print):
             detail = ""
             if event == "include":
                 nodes.update(row["nodes"])
+                detail = f"{row.get('source', 'selection')} {row['nodes']}"
+            elif event == "skip":
+                detail = f"skipped new object {row['node']} ({row['error']})"
             elif event in ("state", "absent"):
                 node = row["node"]
                 if node not in nodes or row["previous"] != active.get(str(node)):
@@ -74,6 +77,14 @@ def inspect(folder, emit=print):
                         checked.add(digest)
                     active[str(node)] = digest
                     detail += " | " + ", ".join(row["reasons"]) + " | " + describe(row["diff"])
+                context = row.get("input", {})
+                if "tool" in context:
+                    detail += f" | tool {context['tool']} | level {context['subobject_level']}"
+                if "selection" in context:
+                    selection = context["selection"]
+                    detail += f" | {selection['domain']} selection {selection['count']}"
+                if context.get("recent_actions"):
+                    detail += " | recent actions " + ", ".join(context["recent_actions"])
             elif event == "checkpoint":
                 if row["states"] != active:
                     raise ValueError(f"Checkpoint mismatch at line {line}")

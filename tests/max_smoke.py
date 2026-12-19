@@ -34,16 +34,43 @@ def smoke(root):
     window.start()
     window.timer.stop()
     session = rec.session
+    assert window.setup.isHidden() and window.editor.isHidden()
+    print("Compact recorder size", window.sizeHint())
+    assert window.sizeHint().width() <= 330 and window.sizeHint().height() <= 55
+    window.tiny = True
+    window.refresh()
+    print("Minimal recorder size", window.sizeHint())
+    assert window.sizeHint().width() < 110 and window.stop_button.isHidden()
+    window.tiny = False
+    window.refresh()
+    window.write.click()
+    window.note.setText("draft")
+    window.reject()
+    assert not window.note.text() and window.editor.isHidden() and rec.live
+    window.write.click()
+    window.note.setText("lower foot")
+    window.checkpoint("Profile")
+    assert load_rows(session)[-1]["note"] == "Profile · lower foot"
+    assert window.editor.isHidden()
+    window.write.click()
+    assert window.write.text() == "Cancel"
+    window.write.click()
+    assert window.write.text() == "Note" and rec.live
     assert set(session.last) == {handle}
     assert all(len(p) == 4 for p in session.last[handle]["polygons"])
     assert len(session.last[handle]["tri"]) == 12
     before = session.hashes[handle]
+    rt.polyOp.setVertSelection(obj, rt.execute("#{1,3}"))
+    assert app["components"](rt, obj, 1)["indices"] == [0, 2]
+    rec._action(["Editable Poly: Chamfer", 123])
     rt.clearUndoBuffer()
     with pymxs.undo(True, "Move synthetic box"):
         obj.pos = rt.Point3(3, 2, 1)
     other.pos = rt.Point3(5, 0, 0)
     settle(rec)
     assert session.hashes[handle] != before, rec.pending
+    context = load_rows(session)[-1]["input"]
+    assert "tool" in context and "chamfer" in context["recent_actions"]
     assert session.last[handle]["object_tm"][3] == [3, 2, 1]
     assert set(session.last) == {handle}
     rt.execute("max undo")
@@ -111,9 +138,12 @@ def smoke(root):
     settle(rec)
     assert second not in session.last
     assert rt.isValidNode(obj)
-    window.stop()
+    window.write.click()
+    window.note.setText("Final trim")
+    window.stop_button.click()
     assert not rec.running and rec.hook is None and not rec.callbacks
     rows = load_rows(session)
+    assert rows[-2]["note"] == "Final trim"
     assert rows[-1]["event"] == "stop"
     checker = runpy.run_path(str(Path(__file__).resolve().parents[1] / "inspect_session.py"))
     checker["inspect"](session.path)
@@ -121,7 +151,29 @@ def smoke(root):
         if row["event"] == "state":
             filename = session.path / "states" / (row["state"] + ".json.gz")
             assert json.loads(gzip.decompress(filename.read_bytes()))["tri"]
-    rec.begin(root, [obj])
+    rec.begin(root, [], follow_new=True)
+    new_part = rt.copy(obj)
+    rec.tick(mouse_down=True)
+    assert not rec.session.last
+    settle(rec)
+    assert set(rec.session.last) == {rt.getHandleByAnim(new_part)}
+    rec.pause()
+    rt.box()
+    rec.resume()
+    rt.freeCamera()
+    settle(rec)
+    assert len(rec.session.last) == 1
+    rt.box()
+    rec.stop()
+    assert len(rec.session.hashes) == 2
+    checker["inspect"](rec.session.path)
+    rec.begin(root, [obj], follow_new=False, capture_input=False)
+    rt.select(obj)
+    rt.copy(obj)
+    obj.pos = rt.Point3(4, 8, 12)
+    settle(rec)
+    assert set(rec.session.last) == {handle}
+    assert all("input" not in row for row in load_rows(rec.session))
     window.reject()
     assert not rec.running
     rec.begin(root, [obj])

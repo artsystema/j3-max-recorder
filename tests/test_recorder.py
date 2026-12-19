@@ -124,6 +124,27 @@ class TimelineTests(unittest.TestCase):
         self.assertEqual(change["rgb_corners"], 2)
         self.assertEqual(change["reassigned_faces"], 1)
 
+    def test_action_vocabulary(self):
+        self.assertEqual(j3.action_tag("Editable Poly: Inset"), "inset")
+        self.assertEqual(j3.action_tag("Chamfer_Edges"), "chamfer")
+        self.assertIsNone(j3.action_tag("Open File"))
+        self.assertIsNone(j3.action_tag("Unrecognized macro 123"))
+
+    def test_inputs_only_on_changes(self):
+        s = self.session
+        s.log("skip", node=7, error="ValueError")
+        s.log("include", nodes=[1], source="new_geometry")
+        context = {"tool": "move", "subobject_level": 1, "recent_actions": ["inset"],
+                   "selection": {"count": 1, "domain": "vert", "indices": [3]}}
+        s.record(1, example(), ["test"], context)
+        self.assertFalse(s.record(1, example(), ["test"], {"tool": "select"}))
+        self.assertEqual(self.rows()[-1]["input"], context)
+        s.finish("stop")
+        output = []
+        inspect(self.root, output.append)
+        self.assertIn("recent actions inset", output[3])
+        self.assertIn("skipped new object 7", output[1])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,17 +1,18 @@
 """J3 Edit Recorder for 3ds Max 2024. Run this file from Scripting > Run Script.
 
-Only explicitly enrolled objects are observed. All writes go to a new local
-session folder. No scene changes, network access or persistent callbacks.
+Track the initial selection and, if enabled, new geometry in this scene.
+All writes go to the chosen folder. No scene edits or persistent callbacks.
 """
 import gzip
 import hashlib
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 import time
 import uuid
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 SCHEMA = "j3-edit/1"
 LIMIT = 50000
 
@@ -60,7 +61,7 @@ def summary(old, new):
 class Session:
     """An append-only timeline referencing compressed, content-addressed states."""
 
-    def __init__(self, destination, host, clock=time.monotonic):
+    def __init__(self, destination, host, clock=time.monotonic, **settings):
         self.clock = clock
         self.start = clock()
         self.paused_at = None
@@ -73,7 +74,7 @@ class Session:
         self.path = Path(destination) / "J3-recordings" / (stamp + "-" + uuid.uuid4().hex[:8])
         self.path.mkdir(parents=True, exist_ok=False)
         (self.path / "states").mkdir()
-        self.log("start", schema=SCHEMA, recorder=VERSION, host=host)
+        self.log("start", schema=SCHEMA, recorder=VERSION, host=host, **settings)
 
     def seconds(self):
         t = self.clock() if self.paused_at is None else self.paused_at
@@ -87,12 +88,13 @@ class Session:
             f.write(encode(row) + b"\n")
         self.count += 1
 
-    def record(self, node, state, reasons):
+    def record(self, node, state, reasons, context=None):
         if self.paused_at is not None or self.closed:
             return False
+        extra = {"input": context} if context else {}
         if state is None:
             if node in self.last:
-                self.log("absent", node=node, previous=self.hashes[node], reasons=sorted(reasons))
+                self.log("absent", node=node, previous=self.hashes[node], reasons=sorted(reasons), **extra)
                 del self.last[node], self.hashes[node]
                 return True
             return False
@@ -106,7 +108,7 @@ class Session:
             with file.open("xb") as stream:
                 stream.write(encoded)
         self.log("state", node=node, previous=self.hashes.get(node), state=digest,
-                 reasons=sorted(reasons), diff=summary(self.last.get(node), state))
+                 reasons=sorted(reasons), diff=summary(self.last.get(node), state), **extra)
         self.hashes[node] = digest
         self.last[node] = state
         return True
@@ -191,6 +193,50 @@ def snapshot(rt, obj, limit=LIMIT):
         rt.delete(mesh)
 
 
+# Store only a fixed vocabulary of modelling operations. Max can return
+# arbitrary macro names, file names and localized labels in notifications.
+ACTIONS = re.compile(
+    r"\b(extrude|bevel|chamfer|inset|bridge|weld|cut|slice|loop|ring|connect|"
+    r"attach|detach|clone|mirror|symmetry|collapse|delete|remove|paint|"
+    r"relax|smooth|tessellate|cap|align|move|rotate|scale|flip|split|"
+    r"triangulate|quadrify|grow|shrink|subdivide|transform|shell)\b", re.I)
+TOOLS = {"move", "select", "rotate", "uscale", "nuscale", "squash", "create", "modify"}
+
+
+def action_tag(raw):
+    match = ACTIONS.search(str(raw).replace("_", " "))
+    return match.group(1).lower() if match else None
+
+
+def input_mode(rt):
+    tool = str(rt.toolMode.commandMode).lstrip("#").lower()
+    return {"tool": tool if tool in TOOLS else "other",
+            "subobject_level": int(rt.subObjectLevel or 0)}
+
+
+def components(rt, node, level):
+    """Zero-based indices on an unmodified, editable base, when available."""
+    if not level or len(node.modifiers):
+        return None
+    kind = str(rt.classOf(node.baseObject)).lower()
+    if kind == "editable_poly":
+        ops = rt.polyOp
+        levels = ("", "Vert", "Edge", "Edge", "Face", "Face")
+    elif kind == "editable_mesh":
+        ops = rt
+        levels = ("", "Vert", "Edge", "Face", "Face", "Face")
+    else:
+        return None
+    if not 0 < level < len(levels):
+        return None
+    domain = levels[level]
+    selected = getattr(ops, "get" + domain + "Selection")(node)
+    result = {"domain": domain.lower(), "count": int(selected.numberSet)}
+    if result["count"] <= 256 and selected.count <= 8192:
+        result["indices"] = [i for i, flag in enumerate(selected) if flag]
+    return result
+
+
 class Recorder:
     """UI-thread observer. A NodeEventCallback marks handles, then the UI timer samples them."""
 
@@ -206,6 +252,11 @@ class Recorder:
         self.sweep = []
         self.last_reason = ""
         self.capturing = False
+        self.follow_new = self.capture_input = False
+        self.ignored = set()
+        self.new = set()
+        self.actions = {}
+        self.skipped = 0
 
     @property
     def running(self):
@@ -225,19 +276,30 @@ class Recorder:
             raise ValueError("Select the parts you want to track in Max.")
         return ids
 
-    def begin(self, path, objects):
+    def begin(self, path, objects, follow_new=False, capture_input=True):
         if self.running:
             raise RuntimeError("Already recording")
-        ids = self._selection(objects)
+        ids = set() if follow_new and not objects else self._selection(objects)
         rt = self.rt
+        self.follow_new, self.capture_input = follow_new, capture_input
+        self.ignored = {int(rt.getHandleByAnim(o)) for o in rt.objects} if follow_new else set()
+        self.new.clear()
+        self.actions.clear()
+        self.skipped = 0
         self.handles.clear()
         self.pending.clear()
         self.sweep.clear()
         self.last_reason = ""
-        self.session = Session(path, str(rt.maxVersion()))
+        self.session = Session(path, str(rt.maxVersion()), follow_new=follow_new,
+                               capture_input=capture_input)
         try:
-            self._include(ids)
+            if ids:
+                self._include(ids)
             self.hook = rt.nodeEventCallback(polling=True, all=self._event)
+            if follow_new:
+                self._register("nodeCreated")
+            if capture_input:
+                self._register("actionItemExecutionStarted")
             for event in ("sceneUndo", "sceneRedo", "systemPreNew", "systemPreReset", "filePreOpen"):
                 self._register(event)
             self.last_scan = time.monotonic()
@@ -249,7 +311,14 @@ class Recorder:
         def notify():
             if not self.running:
                 return
-            if event not in ("sceneUndo", "sceneRedo"):
+            if event == "nodeCreated":
+                obj = self.rt.callbacks.notificationParam()
+                if obj is not None:
+                    self._created(int(self.rt.getHandleByAnim(obj)))
+            elif event == "actionItemExecutionStarted":
+                if self.live and not self.capturing:
+                    self._action(self.rt.callbacks.notificationParam())
+            elif event not in ("sceneUndo", "sceneRedo"):
                 self.stop(event, flush=False)
             elif self.live:
                 # A Max undo can concern an unrelated object. Only persist it
@@ -258,13 +327,71 @@ class Recorder:
         self.callbacks.append(notify)
         self.rt.callbacks.addScript(self.rt.name(event), notify, id=self.token)
 
-    def _include(self, ids):
+    def _created(self, handle):
+        if not self.live:
+            self.ignored.add(handle)
+        elif handle not in self.ignored and handle not in self.handles:
+            self.new.add(handle)
+
+    def _follow(self, single=False):
+        # Do not inspect partially constructed objects inside a Max callback.
+        while self.new:
+            handle = self.new.pop()
+            if handle in self.handles or handle in self.ignored:
+                continue
+            obj = self.rt.getAnimByHandle(handle)
+            if obj is None or not self.rt.isValidNode(obj):
+                continue
+            self.ignored.add(handle)
+            if self.rt.superClassOf(obj) != self.rt.GeometryClass:
+                continue
+            try:
+                self._include({handle}, source="new_geometry")
+            except (RuntimeError, ValueError, AttributeError) as error:
+                # An unsupported new guide should not interrupt the rebuild.
+                self.skipped += 1
+                self.session.log("skip", node=handle, error=type(error).__name__)
+            if single:
+                break
+
+    def _action(self, params):
+        # Keep recognized action hints in memory only until the next sample.
+        try:
+            tag = action_tag(params[0]) if params is not None else None
+            if tag:
+                for obj in self.rt.selection:
+                    handle = int(self.rt.getHandleByAnim(obj))
+                    if handle in self.handles:
+                        history = self.actions.setdefault(handle, [])
+                        history.append((time.monotonic(), tag))
+                        del history[:-8]
+        except (RuntimeError, AttributeError, TypeError, IndexError):
+            return
+
+    def _context(self, handle, node):
+        if not self.capture_input:
+            return None
+        now = time.monotonic()
+        hints = [tag for t, tag in self.actions.pop(handle, []) if now - t <= 8]
+        context = {"recent_actions": hints} if hints else {}
+        try:
+            if node is not None and self.rt.isValidNode(node) and node.isSelected:
+                context.update(input_mode(self.rt))
+                selected = components(self.rt, node, context["subobject_level"])
+                if selected:
+                    context["selection"] = selected
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            pass  # Some modifiers expose no readable component selection.
+        return context
+
+    def _include(self, ids, source="selection"):
         ids = ids - self.handles
         if not ids:
             raise ValueError("Selection is already tracked")
         states = {k: snapshot(self.rt, self.rt.getAnimByHandle(k)) for k in sorted(ids)}
-        self.session.log("include", nodes=sorted(ids))
+        self.session.log("include", nodes=sorted(ids), source=source)
         self.handles.update(ids)
+        self.new.difference_update(ids)
         for k, state in states.items():
             self.session.record(k, state, {"baseline"})
 
@@ -280,9 +407,12 @@ class Recorder:
                 self.last_change = time.monotonic()
 
     def _event(self, event, handles):
-        if self.live and not self.capturing and handles is not None:
+        if self.running and not self.capturing and handles is not None:
             name = str(event).lstrip("#")
-            if name.lower() not in ("selectionchanged", "subobjectselectionchanged",
+            if self.follow_new and name.lower() == "added":
+                for handle in handles:
+                    self._created(int(handle))
+            if self.live and name.lower() not in ("selectionchanged", "subobjectselectionchanged",
                                     "wirecolorchanged", "hidechanged", "freezechanged"):
                 self.mark((int(k) for k in handles), name)
 
@@ -306,7 +436,9 @@ class Recorder:
             return
         self.capturing = True
         try:
+            deadline = time.monotonic() + 0.035
             if reason:
+                self._follow()
                 self.mark(self.handles, reason)
                 self.sweep.clear()
                 self.last_scan = time.monotonic()
@@ -317,8 +449,12 @@ class Recorder:
                 state = None
                 if node is not None and self.rt.isValidNode(node):
                     state = snapshot(self.rt, node)
-                self.session.record(handle, state, reasons)
+                self.session.record(handle, state, reasons, self._context(handle, node))
                 self.pending.pop(handle)
+                # Share a multi-part edit over several ticks. Explicit saves
+                # always flush the complete selection.
+                if reason is None and time.monotonic() >= deadline:
+                    break
         finally:
             self.capturing = False
 
@@ -328,6 +464,8 @@ class Recorder:
         self.rt.triggerNodeEventCallback(self.hook)
         if mouse_down:
             return
+        if self.new:
+            self._follow(single=True)
         self._poll_transforms()
         now = time.monotonic()
         if self.pending and now - self.last_change >= 0.35:
@@ -353,6 +491,7 @@ class Recorder:
         if self.live:
             self.rt.triggerNodeEventCallback(self.hook)
             self._scan("pause")
+            self.actions.clear()
             self.session.pause()
 
     def resume(self):
@@ -377,6 +516,9 @@ class Recorder:
                 self.rt.callbacks.removeScripts(id=self.token)
             finally:
                 self.callbacks.clear()
+                self.actions.clear()
+                self.new.clear()
+                self.ignored.clear()
                 self.pending.clear()
                 try:
                     self.session.finish(reason)
@@ -395,6 +537,8 @@ def show(visible=True):
     key = "J3EditRecorderWindow"
     previous = parent.findChild(QtWidgets.QDialog, key) if parent is not None else None
     if previous:
+        previous.tiny = False
+        previous.refresh()
         previous.show()
         previous.raise_()
         previous.activateWindow()
@@ -402,144 +546,277 @@ def show(visible=True):
 
     class Window(QtWidgets.QDialog):
         def __init__(self):
-            super().__init__(parent, QtCore.Qt.Tool)
+            super().__init__(parent, QtCore.Qt.Tool | QtCore.Qt.FramelessWindowHint)
             self.setObjectName(key)
             self.setAttribute(QtCore.Qt.WA_DeleteOnClose)
-            self.setWindowTitle("J3  /  Edit recorder")
-            qtmax.DisableMaxAcceleratorsOnFocus(self, True)
-            self.setMinimumWidth(390)
+            self.setWindowTitle("J3 Edit Recorder")
             self.engine = Recorder(rt)
             self.destination = None
+            self.drag = None
+            self.tiny = False
+            self.setToolTip("Drag to move. Click REC to hide or restore the controls.")
             self.setStyleSheet("""
-                QDialog { background: #10151c; color: #e2ecf6; }
-                QLabel { color: #bdcbd8; }
-                QLabel#state { font-size: 15px; font-weight: bold; color: #83d4ff; }
-                QLabel#caption { font-size: 11px; color: #efc080; }
-                QPushButton, QLineEdit { color: #e2ecf6; padding: 7px 9px;
-                    background: #141d26; border: 1px solid #344452; border-radius: 4px; }
-                QPushButton:disabled, QLineEdit:disabled { color: #6f8191; background: #10151c; }
-                QPushButton:hover:enabled, QLineEdit:focus { border-color: #6e9bb8; }
-                QPushButton#primary:enabled { color: #72d3ff; background: rgba(56,189,248,20);
-                    border-color: rgba(56,189,248,76); }
+                QDialog { background: #161c23; border: 1px solid #3b4956; }
+                QLabel, QCheckBox { color: #d8e5ef; }
+                QLabel#state { font-weight: bold; padding: 0 5px; }
+                QLabel#caption { font-size: 11px; color: #e7c189; }
+                QPushButton, QLineEdit { color: #e1eaf2; padding: 4px 7px;
+                    background: #222d39; border: 1px solid #344452; border-radius: 3px; }
+                QPushButton:disabled { color: #6f8191; background: #171f27; }
+                QPushButton:hover:enabled, QLineEdit:focus { border-color: #83b8dd; }
+                QPushButton#primary:enabled { color: #83d4ff; border-color: #4583a3; }
             """)
             panel = QtWidgets.QVBoxLayout(self)
-            panel.setContentsMargins(16, 16, 16, 16)
-            panel.setSpacing(10)
+            panel.setContentsMargins(4, 4, 4, 4)
+            panel.setSpacing(4)
+            panel.setSizeConstraint(QtWidgets.QLayout.SetFixedSize)
 
-            def row():
+            def row(container):
                 layout = QtWidgets.QHBoxLayout()
-                panel.addLayout(layout)
+                layout.setSpacing(4)
+                container.addLayout(layout)
                 return layout
 
-            def button(layout, label, fn):
+            def block():
+                widget = QtWidgets.QWidget()
+                layout = QtWidgets.QVBoxLayout(widget)
+                layout.setContentsMargins(6, 4, 6, 6)
+                layout.setSpacing(7)
+                panel.addWidget(widget)
+                return widget, layout
+
+            def button(layout, label, fn, tip=""):
                 b = QtWidgets.QPushButton(label)
                 b.setAutoDefault(False)
+                b.setFocusPolicy(QtCore.Qt.NoFocus)
                 b.clicked.connect(lambda: self.guard(fn))
+                b.setToolTip(tip)
                 layout.addWidget(b)
                 return b
 
+            strip = row(panel)
             self.status = QtWidgets.QLabel()
             self.status.setObjectName("state")
-            self.status.setWordWrap(True)
-            panel.addWidget(self.status)
-            self.details = QtWidgets.QLabel()
-            panel.addWidget(self.details)
-            choose = row()
-            self.folder = button(choose, "Choose case folder…", self.choose)
-            self.browse = button(choose, "Show files", self.browse_files)
-            self.location = QtWidgets.QLabel("Select only the parts you want to record.")
-            self.location.setWordWrap(True)
-            self.location.setTextFormat(QtCore.Qt.PlainText)
-            panel.addWidget(self.location)
-            actions = row()
-            self.begin = button(actions, "Start selection", self.start)
-            self.begin.setObjectName("primary")
-            self.toggle = button(actions, "Pause", self.pause)
-            self.stop_button = button(actions, "Stop", self.stop)
-            self.include = button(panel, "Add selected parts", self.add)
+            self.status.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
+            strip.addWidget(self.status, 1)
+            self.write = button(strip, "Note", self.edit_note, "Optional decision or checkpoint")
+            self.toggle = button(strip, "Pause", self.pause)
+            self.stop_button = button(strip, "Stop", self.stop)
+            self.more = button(strip, "…", self.details_toggle, "Parts, recording status and files")
+            self.close_button = button(strip, "×", self.close, "Close recorder")
+
+            self.editor, edit = block()
+            entry = row(edit)
             self.note = QtWidgets.QLineEdit()
             self.note.setMaxLength(500)
-            self.note.setPlaceholderText("Optional reason for this checkpoint")
+            self.note.setPlaceholderText("Why this change?  Enter saves · Esc cancels")
+            self.note.setMinimumWidth(248)
+            qtmax.DisableMaxAcceleratorsOnFocus(self.note, True)
             self.note.returnPressed.connect(lambda: self.guard(self.checkpoint))
-            panel.addWidget(self.note)
-            self.mark = button(panel, "Save checkpoint", self.checkpoint)
-            self.tip = QtWidgets.QLabel("Automatic snapshots after edits. Add any new or detached pieces explicitly.")
+            entry.addWidget(self.note)
+            self.mark = button(entry, "Save", self.checkpoint)
+            tags = row(edit)
+            for tag in ("Profile", "Topology", "Pigment", "Lines", "Detail"):
+                button(tags, tag, lambda t=tag: self.checkpoint(t), "Save this label and any text")
+            self.editor.hide()
+
+            self.setup, options = block()
+            self.setup.setFixedWidth(360)
+            self.details = QtWidgets.QLabel()
+            self.details.setWordWrap(True)
+            options.addWidget(self.details)
+            self.location = QtWidgets.QLabel("Choose a folder for this prop.")
+            self.location.setWordWrap(True)
+            self.location.setTextFormat(QtCore.Qt.PlainText)
+            options.addWidget(self.location)
+            storage = row(options)
+            self.folder = button(storage, "Choose folder…", self.choose)
+            self.browse = button(storage, "Show files", self.browse_files)
+            self.follow = QtWidgets.QCheckBox("Include all new geometry, including imports")
+            self.inputs = QtWidgets.QCheckBox("Include Max tool and selection context")
+            for checkbox in (self.follow, self.inputs):
+                checkbox.setChecked(True)
+                options.addWidget(checkbox)
+            self.begin = button(options, "Start recording", self.start)
+            self.begin.setObjectName("primary")
+            self.include = button(options, "Add selected parts", self.add)
+            self.tip = QtWidgets.QLabel()
             self.tip.setWordWrap(True)
             self.tip.setTextFormat(QtCore.Qt.PlainText)
             self.tip.setObjectName("caption")
-            panel.addWidget(self.tip)
+            options.addWidget(self.tip)
+            if rt.maxFilePath:
+                self.set_folder(Path(str(rt.maxFilePath)))
             self.timer = QtCore.QTimer(self)
+            self.feedback = QtCore.QTimer(self)
+            self.feedback.setSingleShot(True)
+            self.feedback.timeout.connect(self.reset_note_button)
             self.timer.setInterval(250)
             self.timer.timeout.connect(self.poll)
             self.refresh()
 
+        def set_folder(self, path):
+            self.destination = path
+            self.location.setText(str(path))
+
         def choose(self):
             path = QtWidgets.QFileDialog.getExistingDirectory(self, "Choose a folder for this prop")
             if path:
-                self.destination = Path(path)
-                self.location.setText(str(self.destination))
+                self.set_folder(Path(path))
 
         def browse_files(self):
             os.startfile(str(self.engine.session.path))
 
         def start(self):
-            self.engine.begin(self.destination, list(rt.selection))
+            self.engine.begin(self.destination, list(rt.selection), self.follow.isChecked(),
+                              self.inputs.isChecked())
             self.timer.start()
-            self.tip.setText("Track new pieces with Add selected parts. Existing tracks stay active.")
+            self.tiny = False
+            self.reset_note_button()
+            self.tip.clear()
+            self.setup.hide()
+            self.refresh()
+            self.return_focus()
 
         def add(self):
             self.engine.include(list(rt.selection))
-            self.tip.setText("Selection added. Already tracked parts were skipped.")
+            self.tip.setText("Selection added.")
 
         def pause(self):
             if self.engine.live:
                 self.engine.pause()
-                self.tip.setText("Paused. Resume takes a new snapshot of the tracked parts.")
             else:
                 self.engine.resume()
-                self.tip.setText("Resumed. The paused interval is excluded from the timer.")
+            self.return_focus()
 
-        def checkpoint(self):
-            self.engine.checkpoint(self.note.text().strip())
+        def return_focus(self):
+            if visible and parent is not None:
+                parent.activateWindow()
+
+        def details_toggle(self):
+            self.setup.setVisible(self.setup.isHidden())
+
+        def edit_note(self):
+            if self.editor.isHidden():
+                self.feedback.stop()
+                self.write.setText("Cancel")
+                self.editor.show()
+                self.fit()
+                self.activateWindow()
+                self.note.setFocus()
+            else:
+                self.cancel_note()
+
+        def cancel_note(self):
+            self.editor.hide()
             self.note.clear()
-            self.tip.setText("Checkpoint saved.")
+            self.reset_note_button()
+            self.fit()
+            self.return_focus()
+
+        def checkpoint(self, label=""):
+            text = self.note.text().strip()
+            self.engine.checkpoint(" · ".join(v for v in (label, text) if v))
+            self.cancel_note()
+            self.write.setText("Saved")
+            self.feedback.start(1100)
+
+        def reset_note_button(self):
+            self.feedback.stop()
+            self.write.setText("Note")
 
         def stop(self):
+            if not self.editor.isHidden() and self.note.text().strip():
+                self.checkpoint()
             self.timer.stop()
             self.engine.stop()
-            self.note.clear()
-            self.tip.setText("Stopped. Show files opens the session folder.")
+            self.cancel_note()
+            self.setup.show()
+            self.tip.setText("Saved locally. Show files opens the session folder.")
+            self.refresh()
 
         def refresh(self):
             e = self.engine
             if e.running:
-                status = "Recording" if e.live else "Paused"
-                elapsed = int(e.session.seconds())
-                self.status.setText(f"{status}    {elapsed//60:02d}:{elapsed%60:02d}")
-                self.details.setText(f"{len(e.handles)} tracked   ·   {e.session.count} entries")
+                n = len(e.session.last)
+                state = "● REC" if e.live else "Paused"
+                warning = "  !" if e.skipped else ""
+                self.status.setText(f"{state}  {n}{warning}")
+                self.status.setStyleSheet("color: #ff9386" if e.live else "color: #efc080")
+                if not self.setup.isHidden():
+                    elapsed = int(e.session.seconds())
+                    skipped = f" · {e.skipped} skipped" if e.skipped else ""
+                    self.details.setText(f"{elapsed//60:02d}:{elapsed%60:02d} · {n} parts · "
+                                         f"{e.session.count} entries{skipped}")
             else:
-                self.status.setText("Stopped" if e.session else "Ready")
-                self.details.setText("Nothing is being recorded.")
-            self.begin.setEnabled(bool(self.destination) and not e.running)
-            self.folder.setEnabled(not e.running)
-            self.toggle.setEnabled(e.running)
+                self.setup.show()
+                self.editor.hide()
+                self.status.setStyleSheet("color: #83d4ff")
+                self.status.setText("J3  /  Stopped" if e.session else "J3  /  Edit recorder")
+                self.details.setText("Select the parts to track. For a rebuild, select nothing "
+                                     "and start with new geometry enabled.")
+            for widget in (self.toggle, self.more, self.stop_button, self.write, self.include):
+                widget.setVisible(e.running and not self.tiny)
+            for widget in (self.close_button, self.begin, self.folder, self.follow, self.inputs):
+                widget.setVisible(not e.running)
+            self.begin.setEnabled(bool(self.destination))
             self.toggle.setText("Resume" if e.running and not e.live else "Pause")
-            self.stop_button.setEnabled(e.running)
+            self.toggle.setEnabled(self.editor.isHidden())
             self.browse.setEnabled(e.session is not None)
-            for widget in (self.mark, self.note, self.include):
-                widget.setEnabled(e.live)
+            self.write.setEnabled(e.live)
+            self.include.setEnabled(e.live)
+            self.tip.setVisible(bool(self.tip.text()))
+            self.fit()
+
+        def fit(self):
+            self.layout().activate()
+            if self.isVisible():
+                # Keep the expanded editor on-screen near the right/bottom edge.
+                area = self.screen().availableGeometry()
+                x = max(area.left(), min(self.x(), area.right() - self.width() + 1))
+                y = max(area.top(), min(self.y(), area.bottom() - self.height() + 1))
+                if (x, y) != (self.x(), self.y()):
+                    self.move(x, y)
+
+        def mousePressEvent(self, event):
+            if event.button() == QtCore.Qt.LeftButton:
+                self.drag = event.globalPos() - self.pos()
+                self.pressed = event.globalPos()
+                event.accept()
+
+        def mouseMoveEvent(self, event):
+            if self.drag is not None:
+                self.move(event.globalPos() - self.drag)
+                event.accept()
+
+        def mouseReleaseEvent(self, event):
+            if (self.drag is not None and self.engine.running and self.editor.isHidden()
+                    and self.status.geometry().contains(event.pos())
+                    and (event.globalPos() - self.pressed).manhattanLength() < 4):
+                self.tiny = not self.tiny
+                self.setup.hide()
+                self.refresh()
+                self.return_focus()
+            self.drag = None
+            self.fit()
 
         def guard(self, fn):
             try:
                 fn()
             except Exception as error:
+                self.setup.show()
                 self.tip.setText(str(error))
             self.refresh()
 
         def poll(self):
+            e = self.engine
+            previous_counts = (len(e.session.last), e.skipped)
             if not self.engine.running:
                 self.timer.stop()
-                self.tip.setText("Stopped on scene change. Start a new session for the next prop.")
+                self.note.clear()
+                self.destination = None
+                self.location.setText("Choose a folder for the next prop.")
+                self.tip.setText("Stopped on scene change.")
             else:
                 try:
                     self.engine.tick(bool(QtWidgets.QApplication.mouseButtons()))
@@ -550,12 +827,19 @@ def show(visible=True):
                     except Exception:
                         pass
                     self.tip.setText("Capture stopped. " + str(error))
-            self.refresh()
+            if (not e.running or not self.setup.isHidden()
+                    or previous_counts != (len(e.session.last), e.skipped)):
+                self.refresh()
 
         def reject(self):
-            self.close()
+            if not self.editor.isHidden():
+                self.cancel_note()
+                self.refresh()
+            else:
+                self.close()
 
         def closeEvent(self, event):
+            self.setObjectName("")
             self.timer.stop()
             try:
                 self.engine.stop("window_closed")
@@ -566,6 +850,11 @@ def show(visible=True):
     window = Window()
     if visible:
         window.show()
+        if parent is not None:
+            area = parent.frameGeometry().intersected(parent.screen().availableGeometry())
+            if area.isValid():
+                window.move(area.right() - window.width() - 12, area.top() + 94)
+                window.fit()
     return window
 
 

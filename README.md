@@ -6,18 +6,28 @@ A local 3ds Max panel for learning how a prop changes during a manual rebuild. R
 
 ## Record a prop
 
-1. Save a working copy of your scene. Open **Scripting → Run Script** in Max and choose [J3_Recorder.py](J3_Recorder.py).
-2. Click **Choose case folder** and pick a writable folder for this prop. Use a separate folder per case.
-3. Select only the low or mid poly objects you plan to edit and click **Start selection**. Wait for **Recording**. The first state of each part is now saved. For a rebuild from scratch, start on the first blockout and leave the reference mesh unselected.
-4. Model normally. Changing your selection leaves the original parts enrolled. After a detach, clone or new piece, select it and click **Add selected parts** before refining it. An attach can make the old node disappear. Make sure the receiving node is tracked.
-5. At a decision you want to teach, type a short reason and press Enter or **Save checkpoint**. A blank checkpoint also works. Use a checkpoint before and after a change if both states matter.
-6. Click **Stop** before opening another file. **Show files** opens the saved session. Save the finished scene separately. Keep your input, finished model and session together.
+![Recording strip with Note, Pause, Stop and details](docs/strip.png)  →  ![Collapsed REC badge with one tracked object](docs/tiny.png)
 
-**Pause** first records any pending edits, then stops sampling and excludes that interval from elapsed time. **Resume** records the current state, so edits made while paused can appear together on resume. Use **Stop** to end collection. Closing the panel stops it. Opening, resetting or creating a scene ends the session without a final scan.
+1. Open **Scripting → Run Script** in Max and choose [J3_Recorder.py](J3_Recorder.py). Check the destination. A saved scene suggests its folder. For an unsaved scene, choose a case folder.
+2. Select the pieces you plan to edit and click **Start recording**. **For a rebuild from scratch, select nothing** and leave new geometry enabled. Leave existing reference meshes unselected.
+3. Model normally. The red **REC** count shows how many parts are present. Drag it to move the strip. Click **REC** once for a tiny badge and again to restore the controls.
+4. Click **Stop** before changing scenes. **Show files** opens the recording. Save the finished model separately.
 
-### Useful checkpoints
+### Scope
 
-A few notes per prop are enough. Give the visual reason you made a change. These examples describe decisions that geometry alone cannot explain.
+**Include all new geometry** is on by default for a single-prop scene. New meshes, clones, detached pieces and imports can join automatically after mouse release. This can also include unrelated props and temporary geometry. Turn it off before starting if you work on several assets at once. Existing unselected objects stay out until you add them via **… → Add selected parts**. Selecting an existing part during modeling does not enroll it. Geometry attached to an enrolled mesh becomes part of that mesh.
+
+**Include Max tool and selection context** adds the active tool and sub-object level to changed states when the part is selected. Plain Editable Poly and Editable Mesh objects can also report selected component counts and small index lists. When Max emits a recognized action, the next sample can include a short list of recent modeling terms. Localized tools, scripts and some buttons may supply no usable action. These are contextual hints. A tool can be active without causing the change. Turning this option off leaves geometry and masks enabled.
+
+**Pause** flushes edits and suspends recording. New objects made while paused stay out. **Resume** samples tracked parts again, so their net changes during the break may appear together. Closing the recorder stops it. Opening, resetting or creating a scene ends the session without a final scan. A **!** marks a skipped new mesh. Open **…** to see the count and use **Show files** to inspect the log.
+
+### Optional decisions
+
+![Optional note field with five one-click labels](docs/annotate.png)
+
+There are no prompts while you model. Click **Note**, then choose **Profile**, **Topology**, **Pigment**, **Lines** or **Detail** to save a labeled checkpoint. You can also type a reason and hit Enter, or click a label to include it with your text. Escape cancels the draft and returns you to modeling. A blank note saves an unlabeled checkpoint.
+
+A few words on why you made the change can explain something the geometry alone cannot show.
 
 | Moment | Example note |
 | --- | --- |
@@ -36,9 +46,9 @@ The panel polls Max events every 250 ms and waits for a short quiet period after
 - The evaluated mesh includes world positions, triangle indices, visible edge flags, face material IDs, smoothing groups, object transform, object and material names, base type and modifier class names.
 - An unmodified Editable Poly also includes original polygon loops. Stacks and Editable Mesh objects supply evaluated triangles. A change in triangulation can affect the reported edge changes.
 - Map channel `0` stores the raw color values used for black, red, green and blue regions. Channel `-2` stores the raw vertex alpha values used for line work. Each map has its own face indices so coincident corners can retain distinct values. Missing maps stay absent.
-- Camera views, screen contents, keystrokes, command histories, shader graphs, texture files, UVs and full modifier parameters are outside the capture. The recorder does not modify or save the scene.
+- Camera views, pointer paths, screen contents, raw keystrokes, full command histories, shader graphs, texture files, UVs and full modifier parameters are outside the capture. The recorder does not modify or save the scene.
 
-**Privacy** — recordings contain geometry, names, timestamps and the notes you enter. Keep the case folder outside any public repository. The recorder writes only to the chosen destination. A synced folder or network share follows your own storage settings.
+**Privacy** — recordings contain geometry, names, timestamps, any enabled tool context and the notes you enter. Keep the case folder outside any public repository. The recorder writes only to the chosen destination. A synced folder or network share follows your own storage settings.
 
 ## Recording format and local checks
 
@@ -65,4 +75,4 @@ python -m unittest discover -s tests
 
 The second command requires Max. Use a fresh, empty batch process only. The test creates disposable synthetic objects, uses undo and redo, and resets its test scene. Check the listener log for the final test result.
 
-Autodesk documents the [node event system](https://help.autodesk.com/cloudhelp/2024/ENU/MAXScript-Help/files/MAXScript-Tools-and-Interaction/Change-Handlers-and-Callbacks/GUID-7C91D285-5683-4606-9F7C-B8D3A7CA508B.html), [Python callbacks](https://help.autodesk.com/cloudhelp/2024/ENU/MAXDEV-Python/files/using_pymxs/MAXDEV_Python_using_pymxs_pymxs_registering_callbacks_html.html) and [3ds Max Batch](https://help.autodesk.com/cloudhelp/2024/ENU/3DSMax-Batch/files/GUID-48A78515-C24B-4E46-AC5F-884FBCF40D59.htm).
+Autodesk documents [action notifications](https://help.autodesk.com/cloudhelp/2024/ENU/MAXScript-Help/files/MAXScript-Tools-and-Interaction/Change-Handlers-and-Callbacks/General-Event-Callback-Mechanism/GUID-E67F6251-E084-4394-AD5E-547085406CAC.html), the [node event system](https://help.autodesk.com/cloudhelp/2024/ENU/MAXScript-Help/files/MAXScript-Tools-and-Interaction/Change-Handlers-and-Callbacks/GUID-7C91D285-5683-4606-9F7C-B8D3A7CA508B.html), [Python callbacks](https://help.autodesk.com/cloudhelp/2024/ENU/MAXDEV-Python/files/using_pymxs/MAXDEV_Python_using_pymxs_pymxs_registering_callbacks_html.html) and [3ds Max Batch](https://help.autodesk.com/cloudhelp/2024/ENU/3DSMax-Batch/files/GUID-48A78515-C24B-4E46-AC5F-884FBCF40D59.htm).
