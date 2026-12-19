@@ -199,6 +199,8 @@ def smoke(root):
     assert set(rec.session.last) == {handle}
     assert all("input" not in row for row in load_rows(rec.session))
     window.reject()
+    assert rec.live
+    window.stop()
     assert not rec.running
     rec.begin(root, [obj])
     rt.resetMaxFile(rt.name("noPrompt"))

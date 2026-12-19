@@ -4,11 +4,24 @@ A local 3ds Max panel for learning how a prop changes during a manual rebuild. R
 
 **Target** — 3ds Max 2024 on Windows with its bundled Python and PySide2. The panel is one file. It has no installer, account, startup script, network client or external Python dependencies.
 
-## Resume after an interrupted session
+## Update or resume an edit
 
-Version 1.1.1 skips deleted Editable Poly face slots during editing and Undo. Save your Max scene, close the old recorder with **×**, then run the updated `J3_Recorder.py`. Check that the panel says **1.1.1**. Select your current work, choose the same case folder and click **Start recording**. There is no need to reload the model. Keep all session folders together. Each start saves a new baseline and leaves previous files intact.
+Save the Max scene. If the old recorder is still active, click **Stop** when convenient and wait for any unsaved entries. Close the old panel with **×**. Select your current work, leaving existing guides unselected. Run the new `J3_Recorder.py` via **Scripting → Run Script**. Check for **1.2.0**, choose the same case folder and click **Start recording**. Keep all session folders together. Each start saves a fresh baseline. You can keep the scene open throughout.
 
 A timeline refers to geometry files in the adjacent `states` folder. A stop with reason `capture_error` ends the timeline. Edits during the gap cannot be replayed. Save the Max file separately.
+
+## When a warning appears
+
+Click the badge to expand it and **…** for details. You can keep the scene open.
+
+| Display | What to do |
+| --- | --- |
+| **REC !** | A mesh or Max event was unavailable, or a new object exceeded the size limit. The recorder continues with readable parts. It skips deleted polygon slots and retries temporary failures. |
+| **REC · RAM** or **Queued** | Keep Max open. Check the recording folder, permissions and free space. Entries are waiting in memory. Saving retries automatically. |
+| **WAIT** | Let the recorder catch up before making more changes. Open **…** to see whether a timer error or a full buffer is delaying capture. |
+| **Unsaved !** after Stop | Leave the panel open until it shows **Stopped**. If asked to discard entries, choose **No** to keep retrying. |
+
+For a temporary write failure, the recorder retains ordered entries in memory and retries about every two seconds. At 32 MiB of queued data or 2,000 entries it suspends sampling. Once space is available it checks the live geometry again and records a `resync` event. Intermediate operations during a suspension can be lost. RAM entries cannot survive a Max crash or forced exit. Use a writable local folder for long sessions.
 
 ## Record a prop
 
@@ -33,7 +46,7 @@ A timeline refers to geometry files in the adjacent `states` folder. A stop with
 
 ![Optional note field with five one-click labels](docs/annotate.png)
 
-There are no prompts while you model. Click **Note**, then choose **Profile**, **Topology**, **Pigment**, **Lines** or **Detail** to save a labeled checkpoint. You can also type a reason and hit Enter, or click a label to include it with your text. Escape cancels the draft and returns you to modeling. A blank note saves an unlabeled checkpoint.
+Click **Note**, then choose **Profile**, **Topology**, **Pigment**, **Lines** or **Detail** to save a labeled checkpoint. You can also type a reason and hit Enter, or click a label to include it with your text. Escape cancels a draft or hides details and keeps recording. A blank note saves an unlabeled checkpoint.
 
 A few words on why you made the change can explain something the geometry alone cannot show.
 
@@ -79,8 +92,9 @@ The reader checks file hashes, mesh indices, state references and session comple
 ```powershell
 python -m unittest discover -s tests
 & "$env:ProgramFiles\Autodesk\3ds Max 2024\3dsmaxbatch.exe" (Resolve-Path .\tests\max_smoke.py).Path -listenerlog "$PWD\max-smoke.log"
+& "$env:ProgramFiles\Autodesk\3ds Max 2024\3dsmaxbatch.exe" (Resolve-Path .\tests\max_stress.py).Path -listenerlog "$PWD\max-stress.log"
 ```
 
-The second command requires Max. Use a fresh, empty batch process only. The test creates disposable synthetic objects, uses undo and redo, and resets its test scene. Check the listener log for the final test result.
+Run each Max test in a fresh, empty batch process. They create disposable synthetic objects and reset their own test scenes. The stress test exercises poly edits, material IDs, modifiers, detach and attach, bulk deletion, Undo and Redo, folder outages, the Qt timer and repeated sessions. Check the listener logs for the final PASS messages.
 
 Autodesk documents [action notifications](https://help.autodesk.com/cloudhelp/2024/ENU/MAXScript-Help/files/MAXScript-Tools-and-Interaction/Change-Handlers-and-Callbacks/General-Event-Callback-Mechanism/GUID-E67F6251-E084-4394-AD5E-547085406CAC.html), the [node event system](https://help.autodesk.com/cloudhelp/2024/ENU/MAXScript-Help/files/MAXScript-Tools-and-Interaction/Change-Handlers-and-Callbacks/GUID-7C91D285-5683-4606-9F7C-B8D3A7CA508B.html), [Python callbacks](https://help.autodesk.com/cloudhelp/2024/ENU/MAXDEV-Python/files/using_pymxs/MAXDEV_Python_using_pymxs_pymxs_registering_callbacks_html.html) and [3ds Max Batch](https://help.autodesk.com/cloudhelp/2024/ENU/3DSMax-Batch/files/GUID-48A78515-C24B-4E46-AC5F-884FBCF40D59.htm).

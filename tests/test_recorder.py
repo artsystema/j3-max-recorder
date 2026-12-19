@@ -184,6 +184,158 @@ class TimelineTests(unittest.TestCase):
         self.session.finish("test")
         inspect(self.root, lambda _: None)
 
+    def test_bad_baseline_with_follow_disabled_can_rejoin(self):
+        rec = self.engine()
+        with patch.object(j3, "snapshot", side_effect=[ReferenceError(), example()]):
+            rec._include({1, 2})
+        self.assertEqual(len(rec.retry), 1)
+        self.assertEqual(len(self.session.hashes), 1)
+        with patch.object(j3, "snapshot", return_value=example()):
+            rec.checkpoint("Recovered")
+        self.assertEqual(rec.skipped, 0)
+        self.assertEqual(set(self.session.hashes), {1, 2})
+        self.session.finish("stop")
+        inspect(self.root, lambda _: None)
+
+    def test_nonfinite_coordinate_is_transient(self):
+        with self.assertRaises(ValueError):
+            j3.vec(SimpleNamespace(x=1.0, y=float("nan"), z=2.0))
+
+    def test_host_event_failure_keeps_sampling(self):
+        rec = self.engine()
+        rec._enroll({1: example()}, "selection")
+        rec.rt.triggerNodeEventCallback = unittest.mock.Mock(
+            side_effect=[RuntimeError("host"), TypeError("host"), None])
+        changed = example()
+        changed["xyz"][0][0] = 4.0
+        with patch.object(j3, "snapshot", return_value=changed):
+            rec.checkpoint("1")
+            self.assertEqual(self.session.last[1], changed)
+            self.assertTrue(rec.poll_error)
+            rec.checkpoint("2")
+            rec.checkpoint("3")
+        self.assertTrue(rec.live)
+        self.assertIsNone(rec.poll_error)
+        self.assertEqual(sum(r["event"] == "capture_error" for r in self.rows()), 1)
+        self.session.finish("stop")
+        inspect(self.root, lambda _: None)
+
+    def test_outage_across_pause_stop_and_retry(self):
+        rec = self.engine()
+        rec._enroll({1: example()}, "selection")
+        s = self.session
+        offline = self.root.with_name("offline")
+        self.root.rename(offline)
+        try:
+            for i in range(1, 31):
+                state = example()
+                state["xyz"][0][0] = i
+                s.record(1, state, ["move"])
+            s.pause()
+            s.resume()
+            s.record(1, example(), ["undo"])
+            s.log("checkpoint", note="線", states=dict(s.hashes))
+            s.finish("stop")
+            self.assertEqual(rec.unsaved, 35)
+            self.assertIsInstance(s.write_error, OSError)
+            with self.assertRaisesRegex(RuntimeError, "previous recording"):
+                rec.begin(self.root, [], follow_new=True)
+        finally:
+            offline.rename(self.root)
+        s.retry_at = 0
+        for _ in range(rec.unsaved):
+            rec.tick()
+        self.assertFalse(rec.unsaved)
+        self.assertIsNone(s.write_error)
+        self.assertEqual(s.queued_bytes, 0)
+        self.assertEqual(self.rows()[-2]["note"], "線")
+        inspect(self.root, lambda _: None)
+
+    def test_partial_or_ack_lost_append_resumes_without_duplicates(self):
+        s = self.session
+        for length in [1, 8, 34, -1]:
+            with patch.object(s, "_persist", side_effect=OSError("interrupted")):
+                s.log("checkpoint", note="金縁", states={})
+            line = s.outbox[0][0]
+            with (s.path / "timeline.jsonl").open("ab") as f:
+                f.write(line if length == -1 else line[:length])
+            s.drain(force=True)
+            self.assertFalse(s.outbox)
+        s.finish("stop")
+        self.assertEqual(len(self.rows()), 6)
+        inspect(self.root, lambda _: None)
+
+    def test_refuse_overwriting_unexpected_tail(self):
+        s = self.session
+        path = s.path / "timeline.jsonl"
+        original = path.read_bytes()
+        path.write_bytes(original + b"unknown")
+        s.log("checkpoint", note="kept", states={})
+        self.assertEqual(path.read_bytes(), original + b"unknown")
+        self.assertTrue(s.outbox)
+        path.write_bytes(original)
+        s.drain(force=True)
+        s.finish("stop")
+        inspect(self.root, lambda _: None)
+
+    def test_partial_geometry_cannot_be_referenced(self):
+        s = self.session
+        s.log("include", nodes=[1])
+        with patch.object(j3.Path, "replace", side_effect=PermissionError("locked")):
+            s.record(1, example(), ["baseline"])
+        self.assertEqual(self.rows()[-1]["event"], "include")
+        self.assertFalse(list((s.path / "states").glob("*.gz")))
+        temp = next((s.path / "states").glob("*.tmp"))
+        temp.write_bytes(b"short")
+        s.drain(force=True)
+        self.assertFalse(temp.exists())
+        s.finish("stop")
+        inspect(self.root, lambda _: None)
+
+    def test_queue_limit_waits_then_resyncs(self):
+        rec = self.engine()
+        rec._enroll({1: example()}, "selection")
+        s = self.session
+        changed = example()
+        changed["xyz"][0][0] = 3
+        with patch.object(j3, "BUFFER_ENTRIES", 1), patch.object(
+                s, "_persist", side_effect=OSError("full")):
+            s.log("checkpoint", note="last", states=dict(s.hashes))
+            for _ in range(20):
+                rec.tick()
+            self.assertTrue(rec.overflow)
+            self.assertEqual(rec.unsaved, 1)
+            with self.assertRaisesRegex(RuntimeError, "buffer full"):
+                rec.checkpoint("cannot save")
+            with self.assertRaisesRegex(RuntimeError, "buffer full"):
+                rec.stop()
+            self.assertTrue(rec.live)
+        s.retry_at = 0
+        with patch.object(rec, "_poll_transforms"), patch.object(j3, "snapshot", return_value=changed):
+            rec.tick()
+            rec.last_change -= 1
+            rec.tick()
+        self.assertFalse(rec.overflow)
+        self.assertEqual(s.last[1], changed)
+        self.assertEqual(sum(r["event"] == "resync" for r in self.rows()), 1)
+        s.finish("stop")
+        inspect(self.root, lambda _: None)
+
+    def test_busy_events_cannot_starve_edits(self):
+        rec = self.engine()
+        rec._enroll({1: example()}, "selection")
+        changed = example()
+        changed["xyz"][0][0] = 3
+        rec.mark([1], "first")
+        rec.first_change -= 3
+        rec.mark([1], "another")
+        with patch.object(rec, "_poll_transforms"), patch.object(j3, "snapshot", return_value=changed):
+            rec.tick(mouse_down=True)
+            self.assertNotEqual(self.session.last[1], changed)
+            rec.tick()
+        self.assertEqual(self.session.last[1], changed)
+        self.assertIsNone(rec.first_change)
+
     def test_retry_new_part_and_preserve_disk_errors(self):
         rec = self.engine()
         rec.new.add(1)

@@ -3,19 +3,24 @@
 Track the initial selection and, if enabled, new geometry in this scene.
 All writes go to the chosen folder. No scene edits or persistent callbacks.
 """
+from collections import deque
 import gzip
 import hashlib
 import json
+import math
 import re
 from datetime import datetime, timezone
 from pathlib import Path
 import time
 import uuid
 
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 SCHEMA = "j3-edit/1"
 LIMIT = 50000
-READ_ERRORS = (RuntimeError, ValueError, AttributeError, TypeError, IndexError, OverflowError)
+BUFFER_BYTES = 32 * 1024 * 1024
+BUFFER_ENTRIES = 2000
+READ_ERRORS = (RuntimeError, ValueError, AttributeError, TypeError, LookupError, ArithmeticError, OSError,
+               ReferenceError, SystemError)
 
 
 def utc():
@@ -71,23 +76,83 @@ class Session:
         self.last = {}
         self.hashes = {}
         self.closed = False
+        self.outbox = deque()
+        self.queued_bytes = 0
+        self.offset = 0
+        self.retry_at = 0
+        self.write_error = None
+        self.saved = set()
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         self.path = Path(destination) / "J3-recordings" / (stamp + "-" + uuid.uuid4().hex[:8])
         self.path.mkdir(parents=True, exist_ok=False)
         (self.path / "states").mkdir()
+        (self.path / "timeline.jsonl").touch(exist_ok=False)
         self.log("start", schema=SCHEMA, recorder=VERSION, host=host, **settings)
+        if self.write_error:
+            raise self.write_error
 
     def seconds(self):
         t = self.clock() if self.paused_at is None else self.paused_at
         return round(t - self.start - self.breaks, 3)
 
-    def log(self, event, **fields):
+    @property
+    def full(self):
+        return self.queued_bytes >= BUFFER_BYTES or len(self.outbox) >= BUFFER_ENTRIES
+
+    def _persist(self, line, digest, payload):
+        # A partial gzip must never be mistaken for a completed state on retry.
+        if payload and digest not in self.saved:
+            path = self.path / "states" / (digest + ".json.gz")
+            temp = path.with_suffix(".tmp")
+            if temp.write_bytes(payload) != len(payload):
+                raise OSError("Incomplete geometry write")
+            temp.replace(path)
+            self.saved.add(digest)
+
+        # The last append might have failed after writing some or all bytes.
+        # Finish only our own matching prefix. Never truncate an unrelated edit.
+        with (self.path / "timeline.jsonl").open("r+b") as stream:
+            extra = stream.seek(0, 2) - self.offset
+            if not 0 <= extra <= len(line):
+                raise OSError("Timeline length changed outside the recorder")
+            if extra:
+                stream.seek(self.offset)
+                if stream.read(extra) != line[:extra]:
+                    raise OSError("Timeline changed outside the recorder")
+                stream.seek(self.offset + extra)
+            if stream.write(line[extra:]) != len(line) - extra:
+                raise OSError("Incomplete timeline write")
+        self.offset += len(line)
+
+    def drain(self, force=False):
+        if not self.outbox or (not force and time.monotonic() < self.retry_at):
+            return
+        deadline = time.monotonic() + 0.025
+        while self.outbox:
+            line, digest, payload = self.outbox[0]
+            try:
+                self._persist(line, digest, payload)
+            except OSError as error:
+                self.write_error = error.with_traceback(None)
+                self.retry_at = time.monotonic() + 2.0
+                return
+            self.write_error = None
+            self.retry_at = 0
+            self.outbox.popleft()
+            self.queued_bytes -= len(line) + len(payload)
+            if not force and time.monotonic() >= deadline:
+                return
+
+    def log(self, event, *, payload=b"", **fields):
         if self.closed:
             raise RuntimeError("Session closed")
         row = dict(event=event, seq=self.count, utc=utc(), seconds=self.seconds(), **fields)
-        with (self.path / "timeline.jsonl").open("ab") as f:
-            f.write(encode(row) + b"\n")
+        line = encode(row) + b"\n"
+        self.outbox.append((line, fields.get("state"), payload))
+        self.queued_bytes += len(line) + len(payload)
         self.count += 1
+        if len(self.outbox) == 1:
+            self.drain()
 
     def record(self, node, state, reasons, context=None):
         if self.paused_at is not None or self.closed:
@@ -103,12 +168,8 @@ class Session:
         digest = hashlib.sha256(raw).hexdigest()
         if self.hashes.get(node) == digest:
             return False
-        file = self.path / "states" / (digest + ".json.gz")
-        if not file.exists():
-            encoded = gzip.compress(raw, compresslevel=2, mtime=0)
-            with file.open("xb") as stream:
-                stream.write(encoded)
-        self.log("state", node=node, previous=self.hashes.get(node), state=digest,
+        payload = b"" if digest in self.saved else gzip.compress(raw, compresslevel=2, mtime=0)
+        self.log("state", payload=payload, node=node, previous=self.hashes.get(node), state=digest,
                  reasons=sorted(reasons), diff=summary(self.last.get(node), state), **extra)
         self.hashes[node] = digest
         self.last[node] = state
@@ -125,15 +186,19 @@ class Session:
             self.paused_at = None
             self.log("resume")
 
-    def finish(self, reason):
+    def finish(self, reason, **details):
         if not self.closed:
-            self.log("stop", reason=reason)
+            self.log("stop", reason=reason, **details)
             self.closed = True
             self.last.clear()
+            self.drain(force=True)
 
 
 def vec(value):
-    return [float(value.x), float(value.y), float(value.z)]
+    point = [float(value.x), float(value.y), float(value.z)]
+    if not all(map(math.isfinite, point)):
+        raise ValueError("Non-finite mesh coordinate")
+    return point
 
 
 def triangle(value):
@@ -186,6 +251,9 @@ def snapshot(rt, obj, limit=LIMIT):
             raise DenseMesh("Dense mesh. Track the low/mid rebuild instead of its guide.")
         vertex, face, mat, visible = rt.getVert, rt.getFace, rt.getFaceMatID, rt.getEdgeVis
         ids = range(1, nf + 1)
+        triangles = [triangle(face(mesh, i)) for i in ids]
+        if any(index < 0 or index >= nv for row in triangles for index in row):
+            raise ValueError("Incomplete triangle indices")
         maps = {}
         for channel in (0, -2):
             data = read_channel(rt.meshop, mesh, channel, nf)
@@ -200,7 +268,7 @@ def snapshot(rt, obj, limit=LIMIT):
             "material": str(obj.material.name) if obj.material is not None else None,
             "object_tm": [vec(tm.row1), vec(tm.row2), vec(tm.row3), vec(tm.row4)],
             "xyz": [vec(vertex(mesh, i)) for i in range(1, nv + 1)],
-            "tri": [triangle(face(mesh, i)) for i in ids],
+            "tri": triangles,
             "edge_visibility": [sum(int(visible(mesh, i, k)) << (k-1) for k in (1, 2, 3)) for i in ids],
             "material_ids": [int(mat(mesh, i)) for i in ids],
             "smoothing_groups": [int(rt.getFaceSmoothGroup(mesh, i)) for i in ids],
@@ -282,6 +350,13 @@ class Recorder:
         self.actions = {}
         self.retry = {}
         self.too_dense = set()
+        self.poll_error = None
+        self.overflow = False
+        self.first_change = None
+
+    @property
+    def unsaved(self):
+        return len(self.session.outbox) if self.session else 0
 
     @property
     def skipped(self):
@@ -315,6 +390,8 @@ class Recorder:
     def begin(self, path, objects, follow_new=False, capture_input=True):
         if self.running:
             raise RuntimeError("Already recording")
+        if self.unsaved:
+            raise RuntimeError("Waiting for the previous recording to finish saving.")
         ids = set() if follow_new and not objects else self._selection(objects)
         rt = self.rt
         self.follow_new, self.capture_input = follow_new, capture_input
@@ -327,6 +404,8 @@ class Recorder:
         self.pending.clear()
         self.sweep.clear()
         self.last_reason = ""
+        self.poll_error = self.first_change = None
+        self.overflow = False
         self.session = Session(path, str(rt.maxVersion()), follow_new=follow_new,
                                capture_input=capture_input)
         try:
@@ -349,12 +428,18 @@ class Recorder:
             if not self.running:
                 return
             if event == "nodeCreated":
-                obj = self.rt.callbacks.notificationParam()
-                if obj is not None:
-                    self._created(int(self.rt.getHandleByAnim(obj)))
+                try:
+                    obj = self.rt.callbacks.notificationParam()
+                    if obj is not None:
+                        self._created(int(self.rt.getHandleByAnim(obj)))
+                except READ_ERRORS:
+                    pass  # The added event can resolve the handle after construction.
             elif event == "actionItemExecutionStarted":
                 if self.live and not self.capturing:
-                    self._action(self.rt.callbacks.notificationParam())
+                    try:
+                        self._action(self.rt.callbacks.notificationParam())
+                    except READ_ERRORS:
+                        pass
             elif event not in ("sceneUndo", "sceneRedo"):
                 self.stop(event, flush=False)
             elif self.live:
@@ -372,7 +457,7 @@ class Recorder:
 
     def _follow(self, single=False):
         # Do not inspect partially constructed objects inside a Max callback.
-        while self.new:
+        while self.new and not self.session.full:
             handle = self.new.pop()
             if handle in self.handles or handle in self.ignored:
                 continue
@@ -406,7 +491,7 @@ class Recorder:
                         history = self.actions.setdefault(handle, [])
                         history.append((time.monotonic(), tag))
                         del history[:-8]
-        except (RuntimeError, AttributeError, TypeError, IndexError):
+        except READ_ERRORS:
             return
 
     def _context(self, handle, node):
@@ -421,7 +506,7 @@ class Recorder:
                 selected = components(self.rt, node, context["subobject_level"])
                 if selected:
                     context["selection"] = selected
-        except (AttributeError, RuntimeError, TypeError, ValueError):
+        except READ_ERRORS:
             pass  # Some modifiers expose no readable component selection.
         return context
 
@@ -429,15 +514,20 @@ class Recorder:
         ids = ids - self.handles
         if not ids:
             raise ValueError("Selection is already tracked")
-        states = {k: snapshot(self.rt, self.rt.getAnimByHandle(k)) for k in sorted(ids)}
-        self._enroll(states, source)
+        # Enroll first so a single incomplete baseline can be retried even
+        # when automatic inclusion of new objects is switched off.
+        self._track(ids, source)
+        self.mark(ids, "baseline")
+        self._scan(complete=True)
 
-    def _enroll(self, states, source):
-        ids = set(states)
+    def _track(self, ids, source):
         self.session.log("include", nodes=sorted(ids), source=source)
         self.handles.update(ids)
         self.new.difference_update(ids)
         self.too_dense.difference_update(ids)
+
+    def _enroll(self, states, source):
+        self._track(set(states), source)
         for k, state in states.items():
             self.retry.pop(k, None)
             self.session.record(k, state, {"baseline"})
@@ -445,6 +535,7 @@ class Recorder:
     def include(self, objects):
         if not self.live:
             raise RuntimeError("Start or resume first")
+        self._check_storage()
         self._include(self._selection(objects))
 
     def mark(self, handles, reason):
@@ -452,10 +543,14 @@ class Recorder:
             if k in self.handles:
                 self.pending.setdefault(k, set()).add(reason)
                 self.last_change = time.monotonic()
+                if self.first_change is None:
+                    self.first_change = self.last_change
 
     def _event(self, event, handles):
         if self.running and not self.capturing and handles is not None:
             name = str(event).lstrip("#")
+            if self.too_dense and name.lower() == "deleted":
+                self.too_dense.difference_update(int(k) for k in handles)
             if self.follow_new and name.lower() == "added":
                 for handle in handles:
                     self._created(int(handle))
@@ -481,19 +576,24 @@ class Recorder:
             except READ_ERRORS as error:
                 self._defer(handle, error)
 
-    def _scan(self, reason=None, only=None):
+    def _scan(self, reason=None, only=None, complete=False):
         if not self.live or self.capturing:
             return
         self.capturing = True
         try:
             deadline = time.monotonic() + 0.035
             if reason:
+                self.mark(self.handles, reason)
                 self.new.update(self.retry.keys() - self.handles)
                 self._follow()
-                self.mark(self.handles, reason)
                 self.sweep.clear()
                 self.last_scan = time.monotonic()
-            for handle, reasons in list(self.pending.items()):
+            # Restore newly returned objects first, even on a large scene undo.
+            work = sorted(self.pending.items(), key=lambda item: item[0] in self.session.last)
+            for handle, reasons in work:
+                if self.session.full:
+                    self.overflow = True
+                    break
                 if only is not None and handle != only:
                     continue
                 try:
@@ -504,23 +604,68 @@ class Recorder:
                 except READ_ERRORS as error:
                     self._defer(handle, error)
                 else:
-                    # Writes and integrity failures must propagate to the UI.
                     self.session.record(handle, state, reasons, self._context(handle, node))
                     self.retry.pop(handle, None)
                 self.pending.pop(handle)
                 # Share a multi-part edit over several ticks. Explicit saves
                 # always flush the complete selection.
-                if reason is None and time.monotonic() >= deadline:
+                if not complete and reason is None and time.monotonic() >= deadline:
                     break
+            if not self.pending:
+                self.first_change = None
         finally:
             self.capturing = False
 
+    def _pump(self):
+        try:
+            self.rt.triggerNodeEventCallback(self.hook)
+        except READ_ERRORS as error:
+            # Polling transforms and periodic geometry checks can still run.
+            if self.poll_error is None:
+                self.session.log("capture_error", error=type(error).__name__,
+                                 function="triggerNodeEventCallback", line=0, retry=True)
+            self.poll_error = type(error).__name__
+        else:
+            if self.poll_error:
+                self.mark(self.handles, "poll_recovered")
+                self.poll_error = None
+
+    def _check_storage(self):
+        if self.session.full:
+            self.session.drain(force=True)
+            if self.session.full:
+                self.overflow = True
+                raise RuntimeError("Recording buffer full. Restore access to the case folder.")
+
+    def _flush(self, reason):
+        """Explicit actions must scan all parts or leave capture live for retry."""
+        self._check_storage()
+        self._pump()
+        self._resync()
+        self._scan(reason)
+        if self.pending or self.new:
+            self._check_storage()
+            raise RuntimeError("Still sampling parts. Try the action again.")
+
+    def _resync(self):
+        if self.overflow:
+            self.session.log("resync", reason="buffer_full")
+            self.mark(self.handles, "resync")
+            self.overflow = False
+
     def tick(self, mouse_down=False):
-        if not self.live or self.capturing:
+        if self.capturing or self.session is None:
             return
-        self.rt.triggerNodeEventCallback(self.hook)
+        self.session.drain()
+        if not self.live:
+            return
+        if self.session.full:
+            self.overflow = True
+            return
+        self._pump()
         if mouse_down:
             return
+        self._resync()
         now = time.monotonic()
         for handle, at in self.retry.items():
             if now >= at:
@@ -532,7 +677,8 @@ class Recorder:
             self._follow(single=True)
         self._poll_transforms()
         now = time.monotonic()
-        if self.pending and now - self.last_change >= 0.35:
+        if self.pending and (now - self.last_change >= 0.35 or
+                             (self.first_change is not None and now - self.first_change >= 2)):
             self._scan()
         elif not self.pending or now - self.last_scan >= 6.0:
             # Spread fallback reads across idle polls for multi-part props.
@@ -547,37 +693,36 @@ class Recorder:
     def checkpoint(self, text):
         if not self.live:
             raise RuntimeError("Start or resume first")
-        self.rt.triggerNodeEventCallback(self.hook)
-        self._scan("checkpoint")
+        self._flush("checkpoint")
         self.session.log("checkpoint", note=text, states=dict(self.session.hashes),
                          pending_nodes=sorted(self.retry))
 
     def pause(self):
         if self.live:
-            self.rt.triggerNodeEventCallback(self.hook)
-            self._scan("pause")
+            self._flush("pause")
             self.actions.clear()
             self.session.pause()
 
     def resume(self):
         if self.running and not self.live:
-            self.rt.triggerNodeEventCallback(self.hook)
+            self._check_storage()
+            self._pump()
             self.session.resume()
             self._scan("resume_baseline")
 
     def stop(self, reason="stop", flush=True):
         if not self.running:
             return
+        if self.live and flush:
+            self._flush(reason)
+        pending = sorted(set(self.retry).union(self.pending, self.new))
         try:
-            if self.live and flush:
-                self.rt.triggerNodeEventCallback(self.hook)
-                self._scan(reason)
-        finally:
             self.last_reason = reason
+            if self.hook is not None:
+                self.hook.enabled = False
+                self.hook = None
+        finally:
             try:
-                if self.hook is not None:
-                    self.hook.enabled = False
-                    self.hook = None
                 self.rt.callbacks.removeScripts(id=self.token)
             finally:
                 self.callbacks.clear()
@@ -586,7 +731,7 @@ class Recorder:
                 self.ignored.clear()
                 self.pending.clear()
                 try:
-                    self.session.finish(reason)
+                    self.session.finish(reason, pending_nodes=pending)
                 finally:
                     self.session.closed = True
                     self.session.last.clear()
@@ -619,6 +764,8 @@ def show(visible=True):
             self.destination = None
             self.drag = None
             self.tiny = False
+            self.tick_error = ""
+            self.next_tick = 0
             self.setToolTip("Drag to move. Click REC to hide or restore the controls.")
             self.setStyleSheet("""
                 QDialog { background: #161c23; border: 1px solid #3b4956; }
@@ -690,6 +837,11 @@ def show(visible=True):
             self.details = QtWidgets.QLabel()
             self.details.setWordWrap(True)
             options.addWidget(self.details)
+            self.warning = QtWidgets.QLabel()
+            self.warning.setWordWrap(True)
+            self.warning.setTextFormat(QtCore.Qt.PlainText)
+            self.warning.setStyleSheet("color: #efc080")
+            options.addWidget(self.warning)
             self.location = QtWidgets.QLabel("Choose a folder for this prop.")
             self.location.setWordWrap(True)
             self.location.setTextFormat(QtCore.Qt.PlainText)
@@ -735,6 +887,8 @@ def show(visible=True):
         def start(self):
             self.engine.begin(self.destination, list(rt.selection), self.follow.isChecked(),
                               self.inputs.isChecked())
+            self.tick_error = ""
+            self.next_tick = 0
             self.timer.start()
             self.tiny = False
             self.reset_note_button()
@@ -783,7 +937,7 @@ def show(visible=True):
             text = self.note.text().strip()
             self.engine.checkpoint(" · ".join(v for v in (label, text) if v))
             self.cancel_note()
-            self.write.setText("Saved")
+            self.write.setText("Queued" if self.engine.unsaved else "Saved")
             self.feedback.start(1100)
 
         def reset_note_button(self):
@@ -793,21 +947,46 @@ def show(visible=True):
         def stop(self):
             if not self.editor.isHidden() and self.note.text().strip():
                 self.checkpoint()
-            self.timer.stop()
             self.engine.stop()
+            if self.engine.unsaved:
+                self.timer.start()
+            else:
+                self.timer.stop()
             self.cancel_note()
             self.setup.show()
-            self.tip.setText("Saved locally. Show files opens the session folder.")
+            if self.engine.retry:
+                self.tip.setText(f"Final read pending for {len(self.engine.retry)} part(s). "
+                                 "Kept the last readable states. Save your Max scene separately.")
+            else:
+                self.tip.setText("Show files opens the session folder.")
             self.refresh()
 
         def refresh(self):
             e = self.engine
+            warnings = []
+            if e.unsaved:
+                warnings.append(f"{e.unsaved} entries in memory. Retrying automatically. "
+                                "Keep Max open and restore access to the case folder.")
+                if e.session.full:
+                    warnings.append("Buffer full. Sampling suspended until space is available.")
+                if e.session.write_error:
+                    warnings.append(str(e.session.write_error))
+            if e.running and e.poll_error:
+                warnings.append("Max events unavailable. Still checking meshes and retrying.")
+            if e.running and self.tick_error:
+                warnings.append(self.tick_error)
+            self.warning.setText(" ".join(warnings))
+            self.warning.setVisible(bool(warnings))
             if e.running:
                 n = len(e.session.last)
                 state = "● REC" if e.live else "Paused"
-                warning = "  !" if e.skipped else ""
+                if e.session.full or self.tick_error:
+                    state = "WAIT"
+                elif e.unsaved:
+                    state = "REC · RAM" if e.live else "Paused · RAM"
+                warning = "  !" if e.skipped or warnings else ""
                 self.status.setText(f"{state}  {n}{warning}")
-                self.status.setStyleSheet("color: #ff9386" if e.live else "color: #efc080")
+                self.status.setStyleSheet("color: #ff9386" if e.live and not warnings else "color: #efc080")
                 if not self.setup.isHidden():
                     elapsed = int(e.session.seconds())
                     skipped = f" · {len(e.retry)} retrying" if e.retry else ""
@@ -820,13 +999,15 @@ def show(visible=True):
                 self.editor.hide()
                 self.status.setStyleSheet("color: #83d4ff")
                 self.status.setText("J3  /  Stopped" if e.session else "J3  /  Edit recorder  " + VERSION)
+                if e.unsaved:
+                    self.status.setText("J3  /  Unsaved  !")
                 self.details.setText("Select the parts to track. For a rebuild, select nothing "
                                      "and start with new geometry enabled.")
             for widget in (self.toggle, self.more, self.stop_button, self.write, self.include):
                 widget.setVisible(e.running and not self.tiny)
             for widget in (self.close_button, self.begin, self.folder, self.follow, self.inputs):
                 widget.setVisible(not e.running)
-            self.begin.setEnabled(bool(self.destination))
+            self.begin.setEnabled(bool(self.destination) and not e.unsaved)
             self.toggle.setText("Resume" if e.running and not e.live else "Pause")
             self.toggle.setEnabled(self.editor.isHidden())
             self.browse.setEnabled(e.session is not None)
@@ -877,51 +1058,83 @@ def show(visible=True):
 
         def poll(self):
             e = self.engine
-            previous_counts = (len(e.session.last), e.skipped)
-            if not self.engine.running:
-                self.timer.stop()
-                self.note.clear()
-                self.destination = None
-                self.location.setText("Choose a folder for the next prop.")
-                self.tip.setText("Stopped on scene change.")
-            else:
-                try:
-                    self.engine.tick(bool(QtWidgets.QApplication.mouseButtons()))
-                except Exception as error:
+            if e.session is None or time.monotonic() < self.next_tick:
+                return
+            previous_counts = (len(e.session.last), e.skipped, e.unsaved, e.poll_error, self.tick_error)
+            try:
+                e.tick(bool(QtWidgets.QApplication.mouseButtons()))
+                self.tick_error = ""
+            except Exception as error:
+                # A host error on one timer tick must not tear down the callbacks.
+                # Report the first failure in a run, then retry at a lower rate.
+                if not self.tick_error:
+                    trace = error.__traceback__
+                    while trace and trace.tb_next:
+                        trace = trace.tb_next
+                    where = trace.tb_frame.f_code.co_name if trace else "unknown"
+                    line = trace.tb_lineno if trace else 0
+                    self.tick_error = f"Retrying {type(error).__name__} in {where} at line {line}."
+                    self.setup.show()
+                    if e.running:
+                        try:
+                            e.session.log("capture_error", error=type(error).__name__,
+                                          function=where, line=line, retry=True)
+                        except Exception:
+                            pass
+                self.next_tick = time.monotonic() + 2.0
+            if not e.running:
+                if not e.unsaved:
                     self.timer.stop()
-                    try:
-                        trace = error.__traceback__
-                        while trace and trace.tb_next:
-                            trace = trace.tb_next
-                        where = trace.tb_frame.f_code.co_name if trace else "unknown"
-                        line = trace.tb_lineno if trace else 0
-                        self.engine.session.log("capture_error", error=type(error).__name__,
-                                                function=where, line=line)
-                    except Exception:
-                        pass  # The destination itself may be unavailable.
-                    try:
-                        self.engine.stop("capture_error", flush=False)
-                    except Exception:
-                        pass
-                    self.tip.setText("Capture stopped. " + str(error))
-            if (not e.running or not self.setup.isHidden()
-                    or previous_counts != (len(e.session.last), e.skipped)):
+                if e.last_reason in ("systemPreNew", "systemPreReset", "filePreOpen"):
+                    self.note.clear()
+                    self.destination = None
+                    self.location.setText("Choose a folder for the next prop.")
+                    self.tip.setText("Stopped on scene change.")
+            if (not e.running or not self.setup.isHidden() or
+                    previous_counts != (len(e.session.last), e.skipped, e.unsaved, e.poll_error, self.tick_error)):
                 self.refresh()
 
         def reject(self):
             if not self.editor.isHidden():
                 self.cancel_note()
                 self.refresh()
-            else:
+            elif self.engine.running:
+                # Escape is routinely used to end modeling commands.
+                self.setup.hide()
+                self.return_focus()
+            elif not self.engine.unsaved:
                 self.close()
 
+        def confirm_discard(self):
+            self.refresh()
+            self.timer.start()
+            result = QtWidgets.QMessageBox.question(
+                self, "Recording still in memory",
+                "Close and discard unsaved recording entries? Choose No to keep retrying.",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No)
+            return result == QtWidgets.QMessageBox.Yes
+
         def closeEvent(self, event):
+            e = self.engine
+            try:
+                if e.unsaved:
+                    e.session.drain(force=True)
+                discard = bool(e.unsaved)
+                if discard and not self.confirm_discard():
+                    event.ignore()
+                    return
+                e.stop("window_closed", flush=not discard)
+                if e.unsaved and not discard and not self.confirm_discard():
+                    event.ignore()
+                    return
+            except Exception as exc:
+                self.setup.show()
+                self.tip.setText("Final checkpoint failed. " + str(exc))
+                self.refresh()
+                event.ignore()
+                return
             self.setObjectName("")
             self.timer.stop()
-            try:
-                self.engine.stop("window_closed")
-            except Exception as exc:
-                QtWidgets.QMessageBox.warning(self, "Final checkpoint failed", str(exc))
             event.accept()
 
     window = Window()

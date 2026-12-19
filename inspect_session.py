@@ -60,6 +60,10 @@ def inspect(folder, emit=print):
                 detail = f"{label} {row['node']} ({row['error']})"
             elif event == "capture_error":
                 detail = f"{row['error']} in {row['function']} at line {row['line']}"
+                if row.get("retry"):
+                    detail += " | retrying"
+            elif event == "resync":
+                detail = f"Sampling resumed after {row['reason']}. Intermediate edits may be missing."
             elif event in ("state", "absent"):
                 node = row["node"]
                 if node not in nodes or row["previous"] != active.get(str(node)):
@@ -97,6 +101,8 @@ def inspect(folder, emit=print):
             elif event == "stop":
                 stopped = True
                 detail = row["reason"]
+                if row.get("pending_nodes"):
+                    detail += f" | final reads incomplete {row['pending_nodes']}"
             elif event not in ("pause", "resume") and line > 1:
                 raise ValueError(f"Unexpected event at line {line}")
             emit(f"{row['seconds']:8.2f}s  {event:11} {detail}".rstrip())
