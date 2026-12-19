@@ -56,7 +56,10 @@ def inspect(folder, emit=print):
                 nodes.update(row["nodes"])
                 detail = f"{row.get('source', 'selection')} {row['nodes']}"
             elif event == "skip":
-                detail = f"skipped new object {row['node']} ({row['error']})"
+                label = "deferred object" if row.get("retry") else "skipped new object"
+                detail = f"{label} {row['node']} ({row['error']})"
+            elif event == "capture_error":
+                detail = f"{row['error']} in {row['function']} at line {row['line']}"
             elif event in ("state", "absent"):
                 node = row["node"]
                 if node not in nodes or row["previous"] != active.get(str(node)):
@@ -89,6 +92,8 @@ def inspect(folder, emit=print):
                 if row["states"] != active:
                     raise ValueError(f"Checkpoint mismatch at line {line}")
                 detail = json.dumps(row["note"], ensure_ascii=False)
+                if row.get("pending_nodes"):
+                    detail += f" | pending {row['pending_nodes']}"
             elif event == "stop":
                 stopped = True
                 detail = row["reason"]

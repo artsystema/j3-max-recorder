@@ -4,6 +4,12 @@ A local 3ds Max panel for learning how a prop changes during a manual rebuild. R
 
 **Target** — 3ds Max 2024 on Windows with its bundled Python and PySide2. The panel is one file. It has no installer, account, startup script, network client or external Python dependencies.
 
+## Resume after an interrupted session
+
+Version 1.1.1 skips deleted Editable Poly face slots during editing and Undo. Save your Max scene, close the old recorder with **×**, then run the updated `J3_Recorder.py`. Check that the panel says **1.1.1**. Select your current work, choose the same case folder and click **Start recording**. There is no need to reload the model. Keep all session folders together. Each start saves a new baseline and leaves previous files intact.
+
+A timeline refers to geometry files in the adjacent `states` folder. A stop with reason `capture_error` ends the timeline. Edits during the gap cannot be replayed. Save the Max file separately.
+
 ## Record a prop
 
 ![Recording strip with Note, Pause, Stop and details](docs/strip.png)  →  ![Collapsed REC badge with one tracked object](docs/tiny.png)
@@ -19,7 +25,9 @@ A local 3ds Max panel for learning how a prop changes during a manual rebuild. R
 
 **Include Max tool and selection context** adds the active tool and sub-object level to changed states when the part is selected. Plain Editable Poly and Editable Mesh objects can also report selected component counts and small index lists. When Max emits a recognized action, the next sample can include a short list of recent modeling terms. Localized tools, scripts and some buttons may supply no usable action. These are contextual hints. A tool can be active without causing the change. Turning this option off leaves geometry and masks enabled.
 
-**Pause** flushes edits and suspends recording. New objects made while paused stay out. **Resume** samples tracked parts again, so their net changes during the break may appear together. Closing the recorder stops it. Opening, resetting or creating a scene ends the session without a final scan. A **!** marks a skipped new mesh. Open **…** to see the count and use **Show files** to inspect the log.
+**Pause** flushes edits and suspends recording. New objects made while paused stay out. **Resume** samples tracked parts again, so their net changes during the break may appear together. Closing the recorder stops it. Opening, resetting or creating a scene ends the session without a final scan.
+
+**!** indicates a skipped or temporarily unreadable mesh. Open **…** to check the counts. The recorder retries deferred reads and retains the last good state until a new one is available. Checkpoints list pending handles in `pending_nodes`. A partially readable polygon list can include `omitted_polygon_slots` with zero-based slot numbers. The evaluated triangles and available corner maps are saved independently of the polygon list.
 
 ### Optional decisions
 

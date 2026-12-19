@@ -12,9 +12,10 @@ from pathlib import Path
 import time
 import uuid
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 SCHEMA = "j3-edit/1"
 LIMIT = 50000
+READ_ERRORS = (RuntimeError, ValueError, AttributeError, TypeError, IndexError, OverflowError)
 
 
 def utc():
@@ -155,13 +156,34 @@ def read_channel(ops, mesh, channel, faces):
     return {"values": samples, "tri": indices}
 
 
+def read_polygons(poly, obj):
+    """Dead face slots can still be counted after a poly edit or Undo."""
+    loops, missing = [], []
+    for i in range(1, int(poly.getNumFaces(obj)) + 1):
+        corners = poly.getFaceVerts(obj, i)
+        if corners is None:
+            missing.append(i - 1)
+            continue
+        loops.append([int(v) - 1 for v in corners])
+    result = {"polygons": loops}
+    if missing:
+        result["omitted_polygon_slots"] = missing
+    return result
+
+
+class DenseMesh(ValueError):
+    """A reference object too large for the low/mid poly recorder."""
+
+
 def snapshot(rt, obj, limit=LIMIT):
     """Read an evaluated temporary TriMesh. Never collapse the artist's stack."""
     mesh = rt.snapshotAsMesh(obj)
+    if mesh is None:
+        raise RuntimeError("Mesh evaluation is not ready")
     try:
         nv, nf = int(mesh.numverts), int(mesh.numfaces)
         if max(nv, nf) > limit:
-            raise ValueError("Dense mesh. Track the low/mid rebuild instead of its guide.")
+            raise DenseMesh("Dense mesh. Track the low/mid rebuild instead of its guide.")
         vertex, face, mat, visible = rt.getVert, rt.getFace, rt.getFaceMatID, rt.getEdgeVis
         ids = range(1, nf + 1)
         maps = {}
@@ -170,10 +192,11 @@ def snapshot(rt, obj, limit=LIMIT):
             if data:
                 maps[str(channel)] = data
         tm = obj.objectTransform
+        modifiers = obj.modifiers
         result = {
             "name": str(obj.name),
             "base": str(rt.classOf(obj.baseObject)),
-            "modifier_classes": [str(rt.classOf(m)) for m in obj.modifiers],
+            "modifier_classes": [] if modifiers is None else [str(rt.classOf(m)) for m in modifiers],
             "material": str(obj.material.name) if obj.material is not None else None,
             "object_tm": [vec(tm.row1), vec(tm.row2), vec(tm.row3), vec(tm.row4)],
             "xyz": [vec(vertex(mesh, i)) for i in range(1, nv + 1)],
@@ -184,10 +207,11 @@ def snapshot(rt, obj, limit=LIMIT):
             "channels": maps,
         }
         if result["base"].lower() == "editable_poly" and not result["modifier_classes"]:
-            poly = rt.polyOp
-            get_face = poly.getFaceVerts
-            result["polygons"] = [[int(v)-1 for v in get_face(obj, i)]
-                                  for i in range(1, poly.getNumFaces(obj)+1)]
+            try:
+                result.update(read_polygons(rt.polyOp, obj))
+            except READ_ERRORS as error:
+                # Keep evaluated triangles and corner masks during stack changes.
+                result["polygon_read_error"] = type(error).__name__
         return result
     finally:
         rt.delete(mesh)
@@ -256,7 +280,19 @@ class Recorder:
         self.ignored = set()
         self.new = set()
         self.actions = {}
-        self.skipped = 0
+        self.retry = {}
+        self.too_dense = set()
+
+    @property
+    def skipped(self):
+        return len(self.retry) + len(self.too_dense)
+
+    def _defer(self, handle, error):
+        # One log entry per outage. Do not mark the last good mesh deleted.
+        if handle not in self.retry:
+            self.session.log("skip", node=handle, error=type(error).__name__,
+                             retry=True, phase="snapshot" if handle in self.handles else "baseline")
+        self.retry[handle] = time.monotonic() + 2.0
 
     @property
     def running(self):
@@ -285,7 +321,8 @@ class Recorder:
         self.ignored = {int(rt.getHandleByAnim(o)) for o in rt.objects} if follow_new else set()
         self.new.clear()
         self.actions.clear()
-        self.skipped = 0
+        self.retry.clear()
+        self.too_dense.clear()
         self.handles.clear()
         self.pending.clear()
         self.sweep.clear()
@@ -339,18 +376,22 @@ class Recorder:
             handle = self.new.pop()
             if handle in self.handles or handle in self.ignored:
                 continue
-            obj = self.rt.getAnimByHandle(handle)
-            if obj is None or not self.rt.isValidNode(obj):
-                continue
-            self.ignored.add(handle)
-            if self.rt.superClassOf(obj) != self.rt.GeometryClass:
-                continue
             try:
-                self._include({handle}, source="new_geometry")
-            except (RuntimeError, ValueError, AttributeError) as error:
-                # An unsupported new guide should not interrupt the rebuild.
-                self.skipped += 1
+                obj = self.rt.getAnimByHandle(handle)
+                if (obj is None or not self.rt.isValidNode(obj)
+                        or self.rt.superClassOf(obj) != self.rt.GeometryClass):
+                    self.retry.pop(handle, None)
+                    continue
+                state = snapshot(self.rt, obj)
+            except DenseMesh as error:
+                self.ignored.add(handle)
+                self.retry.pop(handle, None)
+                self.too_dense.add(handle)
                 self.session.log("skip", node=handle, error=type(error).__name__)
+            except READ_ERRORS as error:
+                self._defer(handle, error)
+            else:
+                self._enroll({handle: state}, source="new_geometry")
             if single:
                 break
 
@@ -389,10 +430,16 @@ class Recorder:
         if not ids:
             raise ValueError("Selection is already tracked")
         states = {k: snapshot(self.rt, self.rt.getAnimByHandle(k)) for k in sorted(ids)}
+        self._enroll(states, source)
+
+    def _enroll(self, states, source):
+        ids = set(states)
         self.session.log("include", nodes=sorted(ids), source=source)
         self.handles.update(ids)
         self.new.difference_update(ids)
+        self.too_dense.difference_update(ids)
         for k, state in states.items():
+            self.retry.pop(k, None)
             self.session.record(k, state, {"baseline"})
 
     def include(self, objects):
@@ -418,18 +465,21 @@ class Recorder:
 
     def _poll_transforms(self):
         # A transform can change without a NodeEvent notification in batch mode.
-        for handle in self.handles - self.pending.keys():
-            obj = self.rt.getAnimByHandle(handle)
-            old = self.session.last.get(handle)
-            if obj is None or not self.rt.isValidNode(obj):
-                if old is not None:
-                    self.mark([handle], "missing")
-            elif old is None:
-                self.mark([handle], "restored")
-            else:
-                tm = obj.objectTransform
-                if old["object_tm"] != [vec(tm.row1), vec(tm.row2), vec(tm.row3), vec(tm.row4)]:
-                    self.mark([handle], "transform")
+        for handle in self.handles - self.pending.keys() - self.retry.keys():
+            try:
+                obj = self.rt.getAnimByHandle(handle)
+                old = self.session.last.get(handle)
+                if obj is None or not self.rt.isValidNode(obj):
+                    if old is not None:
+                        self.mark([handle], "missing")
+                elif old is None:
+                    self.mark([handle], "restored")
+                else:
+                    tm = obj.objectTransform
+                    if old["object_tm"] != [vec(tm.row1), vec(tm.row2), vec(tm.row3), vec(tm.row4)]:
+                        self.mark([handle], "transform")
+            except READ_ERRORS as error:
+                self._defer(handle, error)
 
     def _scan(self, reason=None, only=None):
         if not self.live or self.capturing:
@@ -438,6 +488,7 @@ class Recorder:
         try:
             deadline = time.monotonic() + 0.035
             if reason:
+                self.new.update(self.retry.keys() - self.handles)
                 self._follow()
                 self.mark(self.handles, reason)
                 self.sweep.clear()
@@ -445,11 +496,17 @@ class Recorder:
             for handle, reasons in list(self.pending.items()):
                 if only is not None and handle != only:
                     continue
-                node = self.rt.getAnimByHandle(handle)
-                state = None
-                if node is not None and self.rt.isValidNode(node):
-                    state = snapshot(self.rt, node)
-                self.session.record(handle, state, reasons, self._context(handle, node))
+                try:
+                    node = self.rt.getAnimByHandle(handle)
+                    state = None
+                    if node is not None and self.rt.isValidNode(node):
+                        state = snapshot(self.rt, node)
+                except READ_ERRORS as error:
+                    self._defer(handle, error)
+                else:
+                    # Writes and integrity failures must propagate to the UI.
+                    self.session.record(handle, state, reasons, self._context(handle, node))
+                    self.retry.pop(handle, None)
                 self.pending.pop(handle)
                 # Share a multi-part edit over several ticks. Explicit saves
                 # always flush the complete selection.
@@ -464,6 +521,13 @@ class Recorder:
         self.rt.triggerNodeEventCallback(self.hook)
         if mouse_down:
             return
+        now = time.monotonic()
+        for handle, at in self.retry.items():
+            if now >= at:
+                if handle in self.handles:
+                    self.pending.setdefault(handle, set()).add("retry")
+                else:
+                    self.new.add(handle)
         if self.new:
             self._follow(single=True)
         self._poll_transforms()
@@ -485,7 +549,8 @@ class Recorder:
             raise RuntimeError("Start or resume first")
         self.rt.triggerNodeEventCallback(self.hook)
         self._scan("checkpoint")
-        self.session.log("checkpoint", note=text, states=dict(self.session.hashes))
+        self.session.log("checkpoint", note=text, states=dict(self.session.hashes),
+                         pending_nodes=sorted(self.retry))
 
     def pause(self):
         if self.live:
@@ -549,7 +614,7 @@ def show(visible=True):
             super().__init__(parent, QtCore.Qt.Tool | QtCore.Qt.FramelessWindowHint)
             self.setObjectName(key)
             self.setAttribute(QtCore.Qt.WA_DeleteOnClose)
-            self.setWindowTitle("J3 Edit Recorder")
+            self.setWindowTitle("J3 Edit Recorder " + VERSION)
             self.engine = Recorder(rt)
             self.destination = None
             self.drag = None
@@ -745,14 +810,16 @@ def show(visible=True):
                 self.status.setStyleSheet("color: #ff9386" if e.live else "color: #efc080")
                 if not self.setup.isHidden():
                     elapsed = int(e.session.seconds())
-                    skipped = f" · {e.skipped} skipped" if e.skipped else ""
+                    skipped = f" · {len(e.retry)} retrying" if e.retry else ""
+                    if e.too_dense:
+                        skipped += f" · {len(e.too_dense)} too dense"
                     self.details.setText(f"{elapsed//60:02d}:{elapsed%60:02d} · {n} parts · "
                                          f"{e.session.count} entries{skipped}")
             else:
                 self.setup.show()
                 self.editor.hide()
                 self.status.setStyleSheet("color: #83d4ff")
-                self.status.setText("J3  /  Stopped" if e.session else "J3  /  Edit recorder")
+                self.status.setText("J3  /  Stopped" if e.session else "J3  /  Edit recorder  " + VERSION)
                 self.details.setText("Select the parts to track. For a rebuild, select nothing "
                                      "and start with new geometry enabled.")
             for widget in (self.toggle, self.more, self.stop_button, self.write, self.include):
@@ -822,6 +889,16 @@ def show(visible=True):
                     self.engine.tick(bool(QtWidgets.QApplication.mouseButtons()))
                 except Exception as error:
                     self.timer.stop()
+                    try:
+                        trace = error.__traceback__
+                        while trace and trace.tb_next:
+                            trace = trace.tb_next
+                        where = trace.tb_frame.f_code.co_name if trace else "unknown"
+                        line = trace.tb_lineno if trace else 0
+                        self.engine.session.log("capture_error", error=type(error).__name__,
+                                                function=where, line=line)
+                    except Exception:
+                        pass  # The destination itself may be unavailable.
                     try:
                         self.engine.stop("capture_error", flush=False)
                     except Exception:

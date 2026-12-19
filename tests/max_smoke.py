@@ -151,6 +151,30 @@ def smoke(root):
         if row["event"] == "state":
             filename = session.path / "states" / (row["state"] + ".json.gz")
             assert json.loads(gzip.decompress(filename.read_bytes()))["tri"]
+    # A deleted slot remains in the count while getFaceVerts returns None.
+    # Exercise the same polling path as an edit following an Undo.
+    rec.begin(root, [obj], follow_new=True)
+    previous = rec.session.hashes[handle]
+    flag = rt.execute("#{2}")
+    try:
+        rt.polyOp.setFaceFlags(obj, flag, 2)
+        assert rt.polyOp.getFaceVerts(obj, 2) is None
+        rec.mark([handle], "sceneUndo")
+        rec.last_change -= 1.0
+        window.poll()
+        settle(rec)
+        assert rec.live and rt.polyOp.isFaceDead(obj, 2)
+        state = rec.session.last[handle]
+        assert state["omitted_polygon_slots"] == [1]
+        assert len(state["polygons"]) == 5 and state["tri"]
+        rec.checkpoint("During topology change")
+    finally:
+        rt.polyOp.setFaceFlags(obj, flag, 0, mask=2)
+    rec.checkpoint("After restore")
+    assert rec.session.hashes[handle] == previous
+    rec.stop()
+    checker["inspect"](rec.session.path)
+    print("PASS Editable Poly dead face, capture continued")
     rec.begin(root, [], follow_new=True)
     new_part = rt.copy(obj)
     rec.tick(mouse_down=True)

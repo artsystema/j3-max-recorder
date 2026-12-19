@@ -5,6 +5,8 @@ import hashlib
 import json
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import J3_Recorder as j3
 from inspect_session import inspect
@@ -144,6 +146,59 @@ class TimelineTests(unittest.TestCase):
         inspect(self.root, output.append)
         self.assertIn("recent actions inset", output[3])
         self.assertIn("skipped new object 7", output[1])
+
+
+    def test_dead_polygon_slot(self):
+        faces = [[1, 2, 3], None, [3, 4, 1]]
+        poly = SimpleNamespace(getNumFaces=lambda obj: 3, getFaceVerts=lambda obj, i: faces[i-1])
+        self.assertEqual(j3.read_polygons(poly, object()),
+                         {"polygons": [[0, 1, 2], [2, 3, 0]], "omitted_polygon_slots": [1]})
+
+    def engine(self):
+        rt = SimpleNamespace(name=str, getAnimByHandle=lambda h: h, isValidNode=bool,
+                             GeometryClass="geo", superClassOf=lambda obj: "geo",
+                             triggerNodeEventCallback=lambda hook: None)
+        rec = j3.Recorder(rt)
+        rec.session = self.session
+        return rec
+
+    def test_retry_does_not_block_other_parts(self):
+        rec = self.engine()
+        rec._enroll({1: example(), 2: example()}, "selection")
+        original = self.session.hashes.copy()
+        changed = example()
+        changed["xyz"][0][0] = 1
+        with patch.object(j3, "snapshot", side_effect=[TypeError("missing"), changed]):
+            rec.checkpoint("During edit")
+        self.assertTrue(rec.live)
+        self.assertEqual(self.rows()[-1]["pending_nodes"], [1])
+        self.assertEqual(self.session.hashes[1], original[1])
+        self.assertNotEqual(self.session.hashes[2], original[2])
+        rec.retry[1] = 0
+        rec.last_change -= 1
+        with patch.object(j3, "snapshot", return_value=changed), patch.object(rec, "_poll_transforms"):
+            rec.tick()
+        self.assertFalse(rec.retry)
+        self.assertEqual(self.session.hashes[1], self.session.hashes[2])
+        self.assertNotIn("absent", [row["event"] for row in self.rows()])
+        self.session.finish("test")
+        inspect(self.root, lambda _: None)
+
+    def test_retry_new_part_and_preserve_disk_errors(self):
+        rec = self.engine()
+        rec.new.add(1)
+        with patch.object(j3, "snapshot", side_effect=AttributeError("unready")):
+            rec._follow()
+        self.assertEqual(rec.skipped, 1)
+        self.assertFalse(rec.handles)
+        with patch.object(j3, "snapshot", return_value=example()):
+            rec.checkpoint("Retry")
+        self.assertEqual(rec.handles, {1})
+        self.assertEqual(rec.skipped, 0)
+        with patch.object(j3, "snapshot", return_value=example()), patch.object(
+                self.session, "record", side_effect=OSError("full")):
+            with self.assertRaises(OSError):
+                rec._scan("checkpoint")
 
 
 if __name__ == "__main__":
